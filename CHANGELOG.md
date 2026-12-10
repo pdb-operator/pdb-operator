@@ -7,9 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-10
+
 ### Security
+- Bumped Go to 1.26.12 to resolve GO-2026-6859 (CVE-2026-97054), an HTTP/1 server crash in `net/http` (#138)
+- Bumped `golang.org/x/net` to v0.62.0 to resolve GO-2026-6860 (CVE-2026-78661) and GO-2026-6866 (CVE-2026-97045) in `x/net/html`, a test-only dependency (#138)
 - Bumped Go to 1.26.10 to resolve GO-2026-6809 (CVE-2026-111943), distrust of compromised intermediate certificates in `crypto/x509` (#128)
 - Bumped Go to 1.26.9 and `golang.org/x/net` to v0.60.0 to resolve eleven vulnerabilities reported by govulncheck: GO-2026-6617, GO-2026-6613, GO-2026-6612, GO-2026-6611, GO-2026-6610, GO-2026-6605 and GO-2026-6603 (`net/http`, five also in `x/net`), GO-2026-6608 (`net/textproto`), GO-2026-6607 (`crypto/tls`), GO-2026-6600 and GO-2026-6599 (`html/template`) (#124)
+
+### Changed
+- Upgraded Kubernetes libraries to v0.37.3 and controller-runtime to v0.25.3 (#130, #136)
+- Upgraded OpenTelemetry to v1.47.0 (#123) and Prometheus `client_golang` to v1.25.0 (#126)
+
+### Testing
+- Bumped Ginkgo to v2.34.0 (#127, #132)
 
 ## [0.5.1] - 2026-10-04
 
@@ -147,7 +158,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Distroless container base image (`gcr.io/distroless/static:nonroot`)
 - Comprehensive test suite with 71-93% coverage across packages
 
-[Unreleased]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/pdb-operator/pdb-operator/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/pdb-operator/pdb-operator/compare/v0.4.0...v0.4.1
