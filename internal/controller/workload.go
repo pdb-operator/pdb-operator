@@ -639,6 +639,12 @@ func RemovePDBTemporarily(ctx context.Context, c client.Client, w WorkloadAccess
 		}
 		return err
 	}
+	// A window is re-evaluated on every wake-up; only write once so the PDB is not
+	// rewritten every minute and the recorded start of the window is preserved.
+	if pdbRelaxed(pdb) && pdb.Spec.MinAvailable != nil &&
+		pdb.Spec.MinAvailable.Type == intstr.Int && pdb.Spec.MinAvailable.IntVal == 0 {
+		return nil
+	}
 	patch := client.MergeFrom(pdb.DeepCopy())
 	if pdb.Annotations == nil {
 		pdb.Annotations = make(map[string]string)
