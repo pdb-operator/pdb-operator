@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-12
+
 ### Security
 - Bumped `golang.org/x/net` to v0.64.0 to resolve GO-2026-7052 (CVE-2026-97047), excessive CPU in `ReverseProxy` trailer forwarding, and GO-2026-7051 (CVE-2026-97044), excessive CPU in IDNA processing (#141)
 
@@ -161,8 +163,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Distroless container base image (`gcr.io/distroless/static:nonroot`)
 - Comprehensive test suite with 71-93% coverage across packages
 
-[Unreleased]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.2...HEAD
-[0.5.2]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.1...v0.5.2
+[Unreleased]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/pdb-operator/pdb-operator/compare/f9eb71c672c326d78da18d51d7dcd63cd35ebfa4...v0.5.3
+[0.5.2]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.1...f9eb71c672c326d78da18d51d7dcd63cd35ebfa4
 [0.5.1]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/pdb-operator/pdb-operator/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/pdb-operator/pdb-operator/compare/v0.4.0...v0.4.1
