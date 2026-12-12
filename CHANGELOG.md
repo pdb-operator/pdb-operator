@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Bumped `golang.org/x/net` to v0.64.0 to resolve GO-2026-7052 (CVE-2026-97047), excessive CPU in `ReverseProxy` trailer forwarding, and GO-2026-7051 (CVE-2026-97044), excessive CPU in IDNA processing (#141)
+
 ## [0.5.2] - 2026-12-10
 
 ### Security
