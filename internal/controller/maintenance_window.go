@@ -17,11 +17,16 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"time"
 
+	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	availabilityv1alpha1 "github.com/pdb-operator/pdb-operator/api/v1alpha1"
 )
@@ -207,4 +212,25 @@ func applyMaintenanceRequeue(result ctrl.Result, config *AvailabilityConfig, now
 		result.RequeueAfter = until
 	}
 	return result
+}
+
+// pdbRelaxed reports whether the PDB is currently relaxed for a maintenance
+// window. The marker is written by the relax helpers and cleared by ReconcilePDB,
+// so it is the signal that a window was opened but not yet closed.
+func pdbRelaxed(pdb *policyv1.PodDisruptionBudget) bool {
+	return pdb != nil && pdb.Annotations[AnnotationMaintenanceMode] == maintenanceModeActive
+}
+
+// relaxedPDBExists loads the PDB of a workload and reports whether it is still
+// relaxed after its maintenance window closed. A missing PDB is not an error.
+func relaxedPDBExists(ctx context.Context, c client.Client, name, namespace string) (bool, error) {
+	pdb := &policyv1.PodDisruptionBudget{}
+	key := types.NamespacedName{Name: name + DefaultPDBSuffix, Namespace: namespace}
+	if err := c.Get(ctx, key, pdb); err != nil {
+		if errors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return pdbRelaxed(pdb), nil
 }

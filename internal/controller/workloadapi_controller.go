@@ -318,11 +318,40 @@ func (r *WorkloadAPIReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		stateChanged = true
 	}
 	if !stateChanged {
-		logger.Info("Skipping reconciliation - no state change detected", map[string]any{
-			"availabilityClass": string(config.AvailabilityClass),
-			"reason":            "no_state_change",
-		})
-		return ctrl.Result{}, nil
+		now := r.now()
+
+		// An idle workload is not reconciled on its own, so a window that opens
+		// between two reconciles would never relax its PDB. Evaluate the window
+		// here, before the fingerprint decides to skip, and keep coming back
+		// while it is open so the PDB is restored when it closes.
+		if IsInMaintenanceWindow(config, now) {
+			logger.Info("In maintenance window, temporarily relaxing PDB", map[string]any{
+				"maintenanceWindow": config.MaintenanceWindow,
+				"reason":            "maintenance_window",
+			})
+			if err := RemovePDBTemporarily(ctx, r.Client, w, log.FromContext(ctx)); err != nil {
+				reconcileErr = err
+				return ctrl.Result{RequeueAfter: DefaultRequeueDelay}, err
+			}
+			return ctrl.Result{RequeueAfter: 1 * time.Minute}, nil
+		}
+
+		relaxed, err := relaxedPDBExists(ctx, r.Client, w.GetName(), w.GetNamespace())
+		if err != nil {
+			// Treat an unreadable PDB as "not relaxed" and let the regular path
+			// reconcile it, which surfaces the error through the usual metrics.
+			logger.Error(err, "Failed to read PDB maintenance state, proceeding with reconciliation", map[string]any{})
+		} else if !relaxed {
+			logger.Info("Skipping reconciliation - no state change detected", map[string]any{
+				"availabilityClass": string(config.AvailabilityClass),
+				"reason":            "no_state_change",
+			})
+			return applyMaintenanceRequeue(ctrl.Result{}, config, now), nil
+		}
+
+		// The window has closed but the PDB is still relaxed: fall through so the
+		// regular path restores it.
+		logger.Info("Maintenance window closed, restoring PDB", map[string]any{"pdbName": w.GetName() + DefaultPDBSuffix})
 	}
 
 	if IsInMaintenanceWindow(config, r.now()) {
