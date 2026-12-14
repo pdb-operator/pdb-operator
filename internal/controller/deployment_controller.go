@@ -341,20 +341,54 @@ func (r *DeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	})
 
 	if !stateChanged {
-		logger.Info("Skipping reconciliation - no state change detected", map[string]any{
-			"availabilityClass": string(config.AvailabilityClass),
-			"source":            config.Source,
-			"policyName":        config.PolicyName,
-			"reason":            "no_state_change",
-			"optimized":         true,
+		now := r.now()
+
+		// An idle workload is not reconciled on its own, so a window that opens
+		// between two reconciles would never relax its PDB. Evaluate the window
+		// here, before the fingerprint decides to skip, and keep coming back
+		// while it is open so the PDB is restored when it closes.
+		if IsInMaintenanceWindow(config, now) {
+			logger.Info("In maintenance window, temporarily relaxing PDB", map[string]any{
+				"maintenanceWindow": config.MaintenanceWindow,
+				"reason":            "maintenance_window",
+			})
+			tracing.AddEvent(ctx, "MaintenanceWindowActive",
+				attribute.String("maintenance_window", config.MaintenanceWindow),
+			)
+			if err := r.removePDBTemporarily(ctx, deployment, log.FromContext(ctx)); err != nil {
+				reconcileErr = err
+				logger.Error(err, "Failed to relax PDB for maintenance window", map[string]any{})
+				return ctrl.Result{RequeueAfter: DefaultRequeueDelay}, err
+			}
+			return ctrl.Result{RequeueAfter: 1 * time.Minute}, nil
+		}
+
+		if !pdbRelaxed(currentPDB) {
+			logger.Info("Skipping reconciliation - no state change detected", map[string]any{
+				"availabilityClass": string(config.AvailabilityClass),
+				"source":            config.Source,
+				"policyName":        config.PolicyName,
+				"reason":            "no_state_change",
+				"optimized":         true,
+			})
+
+			// Add skip event to span
+			tracing.AddEvent(ctx, "SkippedPDB",
+				attribute.String("reason", "no_state_change"),
+			)
+
+			// Keep the wake-up scheduled for the next window boundary
+			return applyMaintenanceRequeue(ctrl.Result{}, config, now), nil
+		}
+
+		// The window has closed but the PDB is still relaxed: fall through so the
+		// regular path restores it.
+		logger.Info("Maintenance window closed, restoring PDB", map[string]any{
+			"pdbName": pdbName.Name,
 		})
-
-		// Add skip event to span
-		tracing.AddEvent(ctx, "SkippedPDB",
-			attribute.String("reason", "no_state_change"),
+		tracing.AddEvent(ctx, "MaintenanceWindowClosed",
+			attribute.String("pdb_name", pdbName.Name),
 		)
-
-		return ctrl.Result{}, nil
 	}
 
 	logger.Info("Using availability configuration", map[string]any{
@@ -1115,6 +1149,13 @@ func (r *DeploymentReconciler) removePDBTemporarily(ctx context.Context, deploym
 			return nil // PDB doesn't exist
 		}
 		return err
+	}
+
+	// A window is re-evaluated on every wake-up; only write once so the PDB is not
+	// rewritten every minute and the recorded start of the window is preserved.
+	if pdbRelaxed(pdb) && pdb.Spec.MinAvailable != nil &&
+		pdb.Spec.MinAvailable.Type == intstr.Int && pdb.Spec.MinAvailable.IntVal == 0 {
+		return nil
 	}
 
 	// Create a patch

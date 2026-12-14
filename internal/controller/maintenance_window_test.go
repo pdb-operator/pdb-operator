@@ -208,3 +208,340 @@ func TestHasStateChanged_PropagatesGetError(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 	assert.False(t, changed)
 }
+
+// TestDeploymentReconciler_MaintenanceWindowBoundary covers #107: a workload in
+// steady state (PDB present, fingerprint stored) is relaxed when a window opens
+// without any other event, and restored when the window closes.
+func TestDeploymentReconciler_MaintenanceWindowBoundary(t *testing.T) {
+	ctx := context.Background()
+
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "idle",
+			Namespace: "default",
+			Annotations: map[string]string{
+				AnnotationAvailabilityClass: "standard",
+				AnnotationMaintenanceWindow: "10:30-11:00 UTC",
+			},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: int32Ptr(3),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "idle"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "idle"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "nginx"}}},
+			},
+		},
+	}
+
+	tr := CreateTestReconcilers(deployment)
+	r := tr.DeploymentReconciler
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "idle", Namespace: "default"}}
+	pdbKey := types.NamespacedName{Name: "idle-pdb", Namespace: "default"}
+
+	// Before the window: finalizer, then the PDB. Nothing changes after this.
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 10, 0, 0, 0, time.UTC))
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	pdb := &policyv1.PodDisruptionBudget{}
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	enforced := *pdb.Spec.MinAvailable
+	require.False(t, pdbRelaxed(pdb))
+
+	// Steady state: the fingerprint skips the PDB work, but the wake-up for the
+	// next window boundary has to survive the skip.
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.NotZero(t, result.RequeueAfter, "steady state must still wake up for the next window")
+	assert.LessOrEqual(t, result.RequeueAfter, maxMaintenanceRequeue)
+
+	// The clock crosses the window start without any workload change.
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 10, 45, 0, 0, time.UTC))
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, time.Minute, result.RequeueAfter, "an open window requeues every minute")
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	assert.True(t, pdbRelaxed(pdb), "the idle workload must be relaxed when the window opens")
+	require.NotNil(t, pdb.Spec.MinAvailable)
+	assert.Equal(t, int32(0), pdb.Spec.MinAvailable.IntVal)
+
+	// A second wake-up inside the same window must not rewrite the PDB.
+	relaxedResourceVersion := pdb.ResourceVersion
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, pdbKey, pdb))
+	assert.Equal(t, relaxedResourceVersion, pdb.ResourceVersion,
+		"an open window must not rewrite the PDB on every wake-up")
+	assert.True(t, pdbRelaxed(pdb))
+
+	// The clock crosses the window end: the PDB is restored without any event.
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 11, 5, 0, 0, time.UTC))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	assert.False(t, pdbRelaxed(pdb), "the PDB must be restored after the window closes")
+	require.NotNil(t, pdb.Spec.MinAvailable)
+	assert.Equal(t, enforced.String(), pdb.Spec.MinAvailable.String())
+}
+
+// TestStatefulSetReconciler_MaintenanceWindowBoundary is the StatefulSet variant
+// of the boundary test above: same skip path, different state tracker.
+func TestStatefulSetReconciler_MaintenanceWindowBoundary(t *testing.T) {
+	ctx := context.Background()
+
+	sts := newTestStatefulSet("idle-sts", "default", 3, map[string]string{
+		AnnotationAvailabilityClass: "standard",
+		AnnotationMaintenanceWindow: "10:30-11:00 UTC",
+	}, nil)
+
+	tr := CreateTestReconcilers(sts)
+	r := tr.StatefulSetReconciler
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "idle-sts", Namespace: "default"}}
+	pdbKey := types.NamespacedName{Name: "idle-sts-pdb", Namespace: "default"}
+
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 10, 0, 0, 0, time.UTC))
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	pdb := &policyv1.PodDisruptionBudget{}
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	enforced := *pdb.Spec.MinAvailable
+	require.False(t, pdbRelaxed(pdb))
+
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.NotZero(t, result.RequeueAfter)
+	assert.LessOrEqual(t, result.RequeueAfter, maxMaintenanceRequeue)
+
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 10, 45, 0, 0, time.UTC))
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, time.Minute, result.RequeueAfter)
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	assert.True(t, pdbRelaxed(pdb))
+	require.NotNil(t, pdb.Spec.MinAvailable)
+	assert.Equal(t, int32(0), pdb.Spec.MinAvailable.IntVal)
+
+	// A second wake-up inside the same window must not rewrite the PDB.
+	relaxedResourceVersion := pdb.ResourceVersion
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, pdbKey, pdb))
+	assert.Equal(t, relaxedResourceVersion, pdb.ResourceVersion,
+		"an open window must not rewrite the PDB on every wake-up")
+	assert.True(t, pdbRelaxed(pdb))
+
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 11, 5, 0, 0, time.UTC))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	assert.False(t, pdbRelaxed(pdb))
+	require.NotNil(t, pdb.Spec.MinAvailable)
+	assert.Equal(t, enforced.String(), pdb.Spec.MinAvailable.String())
+}
+
+// TestLeaderWorkerSetReconciler_MaintenanceWindowBoundary covers #107 for the
+// LeaderWorkerSet controller: the window is evaluated on the fingerprint skip
+// path, so an idle workload is relaxed when the window opens and restored when
+// it closes, without any other event.
+func TestLeaderWorkerSetReconciler_MaintenanceWindowBoundary(t *testing.T) {
+	ctx := context.Background()
+
+	lws := newTestLWS("idle-lws", "default", 4, 2, map[string]string{
+		AnnotationAvailabilityClass: "standard",
+		AnnotationMaintenanceWindow: "10:30-11:00 UTC",
+	}, nil)
+
+	tr := CreateTestReconcilers(lws)
+	r := newLWSTestReconciler(tr)
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "idle-lws", Namespace: "default"}}
+	pdbKey := types.NamespacedName{Name: "idle-lws-pdb", Namespace: "default"}
+
+	// Before the window: finalizer, then the PDB. Nothing changes after this.
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 10, 0, 0, 0, time.UTC))
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	pdb := &policyv1.PodDisruptionBudget{}
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	enforced := *pdb.Spec.MinAvailable
+	require.False(t, pdbRelaxed(pdb))
+
+	// Steady state: the fingerprint skips the PDB work, but the wake-up for the
+	// next window boundary has to survive the skip.
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.NotZero(t, result.RequeueAfter, "steady state must still wake up for the next window")
+	assert.LessOrEqual(t, result.RequeueAfter, maxMaintenanceRequeue)
+
+	// The clock crosses the window start without any workload change.
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 10, 45, 0, 0, time.UTC))
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, time.Minute, result.RequeueAfter, "an open window requeues every minute")
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	require.True(t, pdbRelaxed(pdb))
+	require.NotNil(t, pdb.Spec.MinAvailable)
+	assert.Equal(t, int32(0), pdb.Spec.MinAvailable.IntVal)
+
+	// A second wake-up inside the same window must not rewrite the PDB.
+	relaxedResourceVersion := pdb.ResourceVersion
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, pdbKey, pdb))
+	assert.Equal(t, relaxedResourceVersion, pdb.ResourceVersion,
+		"an open window must not rewrite the PDB on every wake-up")
+	assert.True(t, pdbRelaxed(pdb))
+
+	// The clock crosses the window end: the PDB is restored to its enforced budget.
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 11, 5, 0, 0, time.UTC))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	assert.False(t, pdbRelaxed(pdb))
+	require.NotNil(t, pdb.Spec.MinAvailable)
+	assert.Equal(t, enforced.String(), pdb.Spec.MinAvailable.String())
+}
+
+// TestWorkloadAPIReconciler_MaintenanceWindowBoundary covers #107 for the
+// Workload API controller, which shares the same maintenance-window code path.
+func TestWorkloadAPIReconciler_MaintenanceWindowBoundary(t *testing.T) {
+	ctx := context.Background()
+
+	workload := newTestWorkload("idle-api", 2, true, map[string]string{
+		AnnotationAvailabilityClass: "standard",
+		AnnotationMaintenanceWindow: "10:30-11:00 UTC",
+	}, nil)
+	objs := append(gangFixture("idle-api", 4, 2, map[string]string{"app": "idle-api"}), workload)
+	r := newWorkloadAPITestReconciler(objs...)
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "idle-api", Namespace: "default"}}
+	pdbKey := types.NamespacedName{Name: "idle-api-pdb", Namespace: "default"}
+
+	// Before the window: finalizer, then the PDB. Nothing changes after this.
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 10, 0, 0, 0, time.UTC))
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	pdb := &policyv1.PodDisruptionBudget{}
+	require.NoError(t, r.Get(ctx, pdbKey, pdb))
+	enforced := *pdb.Spec.MinAvailable
+	require.False(t, pdbRelaxed(pdb))
+
+	// Steady state: the fingerprint skips the PDB work, but the wake-up for the
+	// next window boundary has to survive the skip.
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.NotZero(t, result.RequeueAfter, "steady state must still wake up for the next window")
+	assert.LessOrEqual(t, result.RequeueAfter, maxMaintenanceRequeue)
+
+	// The clock crosses the window start without any workload change.
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 10, 45, 0, 0, time.UTC))
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, time.Minute, result.RequeueAfter, "an open window requeues every minute")
+	require.NoError(t, r.Get(ctx, pdbKey, pdb))
+	require.True(t, pdbRelaxed(pdb))
+	require.NotNil(t, pdb.Spec.MinAvailable)
+	assert.Equal(t, int32(0), pdb.Spec.MinAvailable.IntVal)
+
+	// A second wake-up inside the same window must not rewrite the PDB.
+	relaxedResourceVersion := pdb.ResourceVersion
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, pdbKey, pdb))
+	assert.Equal(t, relaxedResourceVersion, pdb.ResourceVersion,
+		"an open window must not rewrite the PDB on every wake-up")
+	assert.True(t, pdbRelaxed(pdb))
+
+	// The clock crosses the window end: the PDB is restored to its enforced budget.
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 11, 5, 0, 0, time.UTC))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, pdbKey, pdb))
+	assert.False(t, pdbRelaxed(pdb))
+	require.NotNil(t, pdb.Spec.MinAvailable)
+	assert.Equal(t, enforced.String(), pdb.Spec.MinAvailable.String())
+}
+
+// TestDeploymentReconciler_PolicyMaintenanceWindowBoundary covers the policy-window
+// variant of #107: the workload sits idle in steady state when the configured
+// window opens, so the relax has to happen on the fingerprint skip path.
+func TestDeploymentReconciler_PolicyMaintenanceWindowBoundary(t *testing.T) {
+	ctx := context.Background()
+
+	policy := &pdbv1alpha1.PDBPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "idle-policy", Namespace: "default"},
+		Spec: pdbv1alpha1.PDBPolicySpec{
+			AvailabilityClass: pdbv1alpha1.Standard,
+			WorkloadSelector:  pdbv1alpha1.WorkloadSelector{MatchLabels: map[string]string{"app": "policy-idle"}},
+			MaintenanceWindows: []pdbv1alpha1.MaintenanceWindow{
+				{Start: "02:00", End: "04:00", Timezone: "UTC"},
+			},
+		},
+	}
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "policy-idle",
+			Namespace: "default",
+			Labels:    map[string]string{"app": "policy-idle"},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: int32Ptr(3),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "policy-idle"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "policy-idle"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "nginx"}}},
+			},
+		},
+	}
+
+	tr := CreateTestReconcilers(policy, deployment)
+	r := tr.DeploymentReconciler
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "policy-idle", Namespace: "default"}}
+	pdbKey := types.NamespacedName{Name: "policy-idle-pdb", Namespace: "default"}
+
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 1, 0, 0, 0, time.UTC))
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	pdb := &policyv1.PodDisruptionBudget{}
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	enforced := *pdb.Spec.MinAvailable
+	require.False(t, pdbRelaxed(pdb))
+
+	// Idle before the window: the wake-up for the boundary survives the skip.
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.NotZero(t, result.RequeueAfter, "steady state must still wake up for the policy window")
+	assert.LessOrEqual(t, result.RequeueAfter, maxMaintenanceRequeue)
+
+	// The clock crosses the window start with no workload change.
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 2, 30, 0, 0, time.UTC))
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, time.Minute, result.RequeueAfter)
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	require.True(t, pdbRelaxed(pdb))
+	require.NotNil(t, pdb.Spec.MinAvailable)
+	assert.Equal(t, int32(0), pdb.Spec.MinAvailable.IntVal)
+
+	// The window closes: the PDB is restored without any workload change.
+	r.Clock = clocktesting.NewFakeClock(time.Date(2026, 6, 24, 4, 30, 0, 0, time.UTC))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, tr.Client.Get(ctx, pdbKey, pdb))
+	assert.False(t, pdbRelaxed(pdb))
+	require.NotNil(t, pdb.Spec.MinAvailable)
+	assert.Equal(t, enforced.String(), pdb.Spec.MinAvailable.String())
+}
