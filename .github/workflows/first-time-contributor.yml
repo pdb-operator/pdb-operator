@@ -1,7 +1,8 @@
 name: First-Time Contributor
 
 on:
-  pull_request:
+  # target: fork PRs get a read-only token; safe as no PR code is checked out
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
     types: [opened]
 
 permissions:
