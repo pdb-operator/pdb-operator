@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-22
+
+### Fixed
+- Maintenance windows now relax the PDBs of idle workloads when the window opens and restore them after it closes. Previously, a workload with no changes skipped the window check and its PDB kept blocking drains (#107, #140)
+
+### Changed
+- Upgraded Kubernetes libraries to v0.37.4 (#144) and OpenTelemetry to v1.48.0 (#145)
+
+### Testing
+- Bumped Ginkgo to v2.37.0 (#146, #148) and Gomega to v1.45.0 (#147)
+
 ## [0.5.3] - 2026-12-12
 
 ### Security
@@ -163,7 +174,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Distroless container base image (`gcr.io/distroless/static:nonroot`)
 - Comprehensive test suite with 71-93% coverage across packages
 
-[Unreleased]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/pdb-operator/pdb-operator/compare/f9eb71c672c326d78da18d51d7dcd63cd35ebfa4...v0.5.3
 [0.5.2]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.1...f9eb71c672c326d78da18d51d7dcd63cd35ebfa4
 [0.5.1]: https://github.com/pdb-operator/pdb-operator/compare/v0.5.0...v0.5.1
